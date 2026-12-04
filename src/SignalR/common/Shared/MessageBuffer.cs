@@ -60,6 +60,11 @@ internal sealed class MessageBuffer : IDisposable
     private long _bufferedByteCount;
     private int _disposed;
 
+    // The writer with a flush still pending after _writeLock was released (transport backpressure), or null. A PipeWriter
+    // only supports one outstanding flush, so RunTimer must not flush an ack on that writer. A writer replaced by
+    // ResendAsync no longer matters, which is why the writer is tracked rather than a flag.
+    private PipeWriter? _pendingFlushWriter;
+
     static MessageBuffer()
     {
         _completedTCS.SetResult(new());
@@ -114,6 +119,13 @@ internal sealed class MessageBuffer : IDisposable
                         await _writeLock.WaitAsync().ConfigureAwait(false);
                         try
                         {
+                            // A write's flush is still pending (transport backpressure). Flushing again would fault that write,
+                            // and the ack would be queued behind its data anyway, so send the ack on a later tick.
+                            if (ReferenceEquals(Volatile.Read(ref _pendingFlushWriter), _writer))
+                            {
+                                continue;
+                            }
+
                             using var cts = CreateBackpressureCancellationTokenSource();
                             _protocol.WriteMessage(_ackMessage, _writer);
                             await _writer.FlushAsync(cts.Token).ConfigureAwait(false);
@@ -173,8 +185,9 @@ internal sealed class MessageBuffer : IDisposable
         await _resend.Task.ConfigureAwait(false);
 
         // Await the flush outside of the _writeLock so AckAsync can make forward progress if there is backpressure.
-        // Multiple flush calls is fine, it's multiple GetMemory calls that are problematic, which is fine since we lock around the actual write
+        // A PipeWriter only supports one outstanding flush, so a flush still pending here is tracked in _pendingFlushWriter for RunTimer.
         ValueTask<FlushResult> writeTask;
+        PipeWriter? pendingFlushWriter = null;
 
         await _writeLock.WaitAsync(cancellationToken: default).ConfigureAwait(false);
         try
@@ -192,13 +205,30 @@ internal sealed class MessageBuffer : IDisposable
                 // Non-ackable message, don't add to buffer
                 writeTask = _writer.WriteAsync(messageBytes, cancellationToken);
             }
+
+            if (!writeTask.IsCompleted)
+            {
+                pendingFlushWriter = _writer;
+                Volatile.Write(ref _pendingFlushWriter, pendingFlushWriter);
+            }
         }
         finally
         {
             _writeLock.Release();
         }
 
-        return await writeTask.ConfigureAwait(false);
+        try
+        {
+            return await writeTask.ConfigureAwait(false);
+        }
+        finally
+        {
+            if (pendingFlushWriter is not null)
+            {
+                // Only clear it if a later write on a new writer has not replaced it
+                Interlocked.CompareExchange(ref _pendingFlushWriter, null, pendingFlushWriter);
+            }
+        }
     }
 
     public async Task AckAsync(AckMessage ackMessage)

@@ -571,6 +571,52 @@ public class MessageBufferTests
     }
 
     [Fact]
+    public async Task AckIsNotFlushedWhileWriteFlushIsPending()
+    {
+        var protocol = new JsonHubProtocol();
+        var connection = new TestConnectionContext();
+        var pipeOptions = new PipeOptions(pauseWriterThreshold: 100, resumeWriterThreshold: 50);
+        var pipes = DuplexPipe.CreateConnectionPair(new PipeOptions(), pipeOptions);
+        connection.Transport = pipes.Transport;
+        var timeProvider = new FakeTimeProvider();
+        using var messageBuffer = new MessageBuffer(connection, protocol, bufferLimit: 100_000, NullLogger.Instance, timeProvider);
+
+        // Simulate receiving a message so an ack is due on the next tick
+        Assert.True(messageBuffer.ShouldProcessMessage(new StreamItemMessage("1", null)));
+
+        // Write will hit pipe backpressure, so its flush is still pending when the ack timer fires
+        var writeTask = messageBuffer.WriteAsync(new SerializedHubMessage(new InvocationMessage("t", new object[] { new byte[200] })), CancellationToken.None);
+        Assert.False(writeTask.IsCompleted);
+
+        timeProvider.Advance(MessageBuffer.AckRate);
+
+        // The ack timer runs asynchronously, give it time to act on the tick while the write's flush is pending.
+        // Flushing the PipeWriter at that point faults the write with "Concurrent reads or writes are not supported."
+        await Task.Delay(100);
+        Assert.False(writeTask.IsCompleted);
+
+        var res = await pipes.Application.Input.ReadAsync();
+        var buffer = res.Buffer;
+        Assert.True(protocol.TryParseMessage(ref buffer, new TestBinder(), out var message));
+        Assert.IsType<InvocationMessage>(message);
+        pipes.Application.Input.AdvanceTo(buffer.Start);
+
+        await writeTask.DefaultTimeout();
+
+        // The ack is sent on a later tick, after the write's data
+        timeProvider.Advance(MessageBuffer.AckRate);
+
+        res = await pipes.Application.Input.ReadAsync();
+        buffer = res.Buffer;
+        Assert.True(protocol.TryParseMessage(ref buffer, new TestBinder(), out message));
+        var ackMessage = Assert.IsType<AckMessage>(message);
+        pipes.Application.Input.AdvanceTo(buffer.Start);
+
+        Assert.Equal(1, ackMessage.SequenceId);
+        Assert.False(connection.Aborted.IsCompleted);
+    }
+
+    [Fact]
     public async Task ReceiveAckDuringResendStillSendsAllMessages()
     {
         var cancelableToken = new CancellationTokenSource().Token;
